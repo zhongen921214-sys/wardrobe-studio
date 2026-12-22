@@ -17,14 +17,14 @@ export interface ImageProcessOptions {
   bgTolerance?: number;
 }
 
-interface DecodedImageSource {
+export interface DecodedImageSource {
   width: number;
   height: number;
   draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
   cleanup: () => void;
 }
 
-async function decodeImageFromFile(file: File): Promise<DecodedImageSource> {
+export async function decodeImageFromFile(file: File): Promise<DecodedImageSource> {
   if (typeof createImageBitmap === 'function') {
     try {
       const bitmap = await createImageBitmap(file);
@@ -219,7 +219,7 @@ function removeEdgeBackground(
   }
 }
 
-async function encodeCanvas(
+export async function encodeCanvas(
   canvas: HTMLCanvasElement,
   preserveAlpha: boolean
 ): Promise<CompressedImageResult> {
