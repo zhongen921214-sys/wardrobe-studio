@@ -1,0 +1,19 @@
+{
+  "name": "Wardrobe Studio 個人電子衣櫥",
+  "short_name": "電子衣櫥",
+  "description": "離線可用的個人電子衣櫥，整理衣物、規劃穿搭並掌握穿著頻率。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F8F7F4",
+  "theme_color": "#2D4A3E",
+  "lang": "zh-Hant",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
