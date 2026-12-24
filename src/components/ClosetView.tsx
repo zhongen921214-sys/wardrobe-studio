@@ -12,6 +12,7 @@ import {
   Loader2,
   Plus,
   Search,
+  ScanSearch,
   Shirt,
   SlidersHorizontal,
   Sparkles,
@@ -38,6 +39,7 @@ import type {
 } from '../types/wardrobe';
 import { ItemDetailModal } from './ItemDetailModal';
 import { ItemFormModal } from './ItemFormModal';
+import { OutfitPhotoImportModal } from './OutfitPhotoImportModal';
 
 export interface ClosetViewProps {
   items: ClothingItem[];
@@ -348,6 +350,7 @@ export function ClosetView({
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
+  const [isPhotoImportOpen, setIsPhotoImportOpen] = useState<boolean>(false);
   const [editingItem, setEditingItem] = useState<ClothingItem | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
@@ -802,6 +805,15 @@ export function ClosetView({
               <span>拍下第一件衣物</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setIsPhotoImportOpen(true)}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#2D4A3E] bg-white px-4 py-2.5 text-sm font-medium text-[#2D4A3E] transition-colors hover:bg-[#EEF4F0]"
+            >
+              <ScanSearch className="h-4 w-4" />
+              <span>上傳穿搭照，自動抓出衣服</span>
+            </button>
+
             {!hasDemoData && (
               <button
                 type="button"
@@ -886,7 +898,16 @@ export function ClosetView({
 
       {/* Floating Add CTA */}
       {items.length > 0 && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-20 z-20 mx-auto flex max-w-7xl justify-end px-4 sm:px-6 md:bottom-6">
+        <div className="pointer-events-none fixed inset-x-0 bottom-20 z-20 mx-auto flex max-w-7xl justify-end gap-2 px-4 sm:px-6 md:bottom-6">
+          <button
+            type="button"
+            onClick={() => setIsPhotoImportOpen(true)}
+            aria-label="從穿搭照抓衣服"
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#2D4A3E] bg-white px-4 py-3 text-sm font-medium text-[#2D4A3E] shadow-lg transition-all hover:bg-[#EEF4F0] active:scale-95"
+          >
+            <ScanSearch className="h-4 w-4" />
+            <span>穿搭照</span>
+          </button>
           <button
             type="button"
             onClick={openAddModal}
@@ -924,6 +945,14 @@ export function ClosetView({
         getItemFullImage={getItemFullImage}
         onSubmitAdd={onAddItem}
         onSubmitEdit={onUpdateItem}
+      />
+
+      {/* Outfit photo -> auto extract garments */}
+      <OutfitPhotoImportModal
+        isOpen={isPhotoImportOpen}
+        onClose={() => setIsPhotoImportOpen(false)}
+        items={items}
+        onAddItem={onAddItem}
       />
     </div>
   );
