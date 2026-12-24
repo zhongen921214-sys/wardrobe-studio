@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
   Eraser,
+  Eye,
   ImagePlus,
   Loader2,
   Pipette,
+  Plus,
   RotateCcw,
   Sun,
   X,
@@ -19,15 +21,17 @@ import {
 } from '../constants/wardrobe';
 import type { NewClothingItemInput, UpdateClothingItemPatch } from '../hooks/useWardrobe';
 import {
-  compressImageFile,
+  generateThumbnailDataUrl,
   processImageDataUrl,
-  sampleWhitePointFromDataUrl,
+  processImageFile,
+  sampleWhitePointDetailed,
 } from '../lib/imageUtils';
 import {
   clearLightingProfile,
   describeLightingTint,
   loadLightingProfile,
   saveLightingProfile,
+  subscribeLightingProfile,
   type LightingProfile,
 } from '../lib/lightingProfile';
 import type {
@@ -42,6 +46,7 @@ export interface ItemFormModalProps {
   onClose: () => void;
   initialItem?: ClothingItem | null;
   defaultCategory?: ClothingCategory;
+  getItemFullImage?: (id: string) => Promise<string | null>;
   onSubmitAdd: (input: NewClothingItemInput) => Promise<unknown>;
   onSubmitEdit?: (id: string, patch: UpdateClothingItemPatch) => Promise<unknown>;
 }
@@ -57,62 +62,170 @@ const TOLERANCE_PRESETS = [
   { label: '強', value: 48 },
 ] as const;
 
+function estimateDataUrlInfo(dataUrl: string): CompressionInfo | null {
+  if (!dataUrl || dataUrl.startsWith('data:image/svg+xml')) return null;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return null;
+  const header = dataUrl.slice(0, commaIdx);
+  const b64Len = dataUrl.length - commaIdx - 1;
+  const sizeKB = Math.max(1, Math.round((b64Len * 3) / 4 / 1024));
+  const format: CompressionInfo['format'] = header.includes('image/webp')
+    ? 'webp'
+    : header.includes('image/png')
+      ? 'png'
+      : 'jpeg';
+  return { sizeKB, format };
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function lockBodyScroll() {
+  const count = Number(document.body.dataset.scrollLocks || '0');
+  document.body.dataset.scrollLocks = String(count + 1);
+  if (count === 0) {
+    document.body.style.overflow = 'hidden';
+  }
+}
+
+function unlockBodyScroll() {
+  const count = Math.max(0, Number(document.body.dataset.scrollLocks || '1') - 1);
+  if (count === 0) {
+    delete document.body.dataset.scrollLocks;
+    document.body.style.overflow = '';
+  } else {
+    document.body.dataset.scrollLocks = String(count);
+  }
+}
+
 export function ItemFormModal({
   isOpen,
   onClose,
   initialItem,
   defaultCategory = 'top',
+  getItemFullImage,
   onSubmitAdd,
   onSubmitEdit,
 }: ItemFormModalProps) {
-  const isEditMode = Boolean(initialItem);
+  const initialItemId = initialItem?.id ?? null;
+  const isEditMode = Boolean(initialItemId);
 
   const [rawImageDataUrl, setRawImageDataUrl] = useState<string>('');
   const [imageDataUrl, setImageDataUrl] = useState<string>('');
+  const [thumbDataUrl, setThumbDataUrl] = useState<string | undefined>(undefined);
+  const [photoDirty, setPhotoDirty] = useState<boolean>(false);
+  const [rawCompressionInfo, setRawCompressionInfo] = useState<CompressionInfo | null>(null);
+  const [compressionInfo, setCompressionInfo] = useState<CompressionInfo | null>(null);
+
   const [category, setCategory] = useState<ClothingCategory>(defaultCategory);
   const [color, setColor] = useState<ClothingColor>('white');
   const [name, setName] = useState<string>('');
   const [seasons, setSeasons] = useState<Season[]>([]);
   const [note, setNote] = useState<string>('');
 
-  const [lightingProfile, setLightingProfile] = useState<LightingProfile | null>(null);
+  const [lightingProfile, setLightingProfile] = useState<LightingProfile | null>(() =>
+    loadLightingProfile()
+  );
   const [applyLighting, setApplyLighting] = useState<boolean>(false);
+  const [userDisabledLighting, setUserDisabledLighting] = useState<boolean>(false);
   const [isPickingWhite, setIsPickingWhite] = useState<boolean>(false);
+  const [pickedMarker, setPickedMarker] = useState<{ x: number; y: number } | null>(null);
   const [removeBg, setRemoveBg] = useState<boolean>(false);
   const [bgTolerance, setBgTolerance] = useState<number>(32);
+  const [compareOriginal, setCompareOriginal] = useState<boolean>(false);
+  const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [compressionInfo, setCompressionInfo] = useState<CompressionInfo | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [warningNote, setWarningNote] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewImgRef = useRef<HTMLImageElement | null>(null);
+  const processReqIdRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const toleranceTimerRef = useRef<number | null>(null);
+  const userReplacedPhotoRef = useRef<boolean>(false);
+  const initialItemRef = useRef<ClothingItem | null>(initialItem ?? null);
+  initialItemRef.current = initialItem ?? null;
+  const dirtyMetaRef = useRef<boolean>(false);
 
+  const cancelInFlightProcess = useCallback(() => {
+    processReqIdRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (toleranceTimerRef.current !== null) {
+      window.clearTimeout(toleranceTimerRef.current);
+      toleranceTimerRef.current = null;
+    }
+  }, []);
+
+  // 監聽全域燈光設定同步（與設定彈窗、穿搭實驗室即時一致）
   useEffect(() => {
-    if (!isOpen) return;
+    return subscribeLightingProfile((nextProfile) => {
+      setLightingProfile(nextProfile);
+      if (!nextProfile) {
+        setApplyLighting(false);
+      }
+    });
+  }, []);
+
+  // 只在開關狀態或目標單品 ID 改變時重設表單，避免父層重繪洗掉使用者輸入
+  useEffect(() => {
+    if (!isOpen) {
+      cancelInFlightProcess();
+      return;
+    }
+
+    cancelInFlightProcess();
+    userReplacedPhotoRef.current = false;
+    dirtyMetaRef.current = false;
+    setConfirmDiscard(false);
 
     const savedProfile = loadLightingProfile();
+    const target = initialItemRef.current;
+
     setLightingProfile(savedProfile);
-    setApplyLighting(Boolean(savedProfile) && !initialItem);
+    setApplyLighting(Boolean(savedProfile) && !target);
+    setUserDisabledLighting(false);
     setIsPickingWhite(false);
+    setPickedMarker(null);
     setRemoveBg(false);
     setBgTolerance(32);
+    setCompareOriginal(false);
+    setIsDragOver(false);
     setStatusNote(null);
+    setWarningNote(null);
+    setPhotoDirty(false);
 
-    if (initialItem) {
-      setRawImageDataUrl(initialItem.imageDataUrl);
-      setImageDataUrl(initialItem.imageDataUrl);
-      setCategory(initialItem.category);
-      setColor(initialItem.color);
-      setName(initialItem.name);
-      setSeasons(initialItem.seasons);
-      setNote(initialItem.note ?? '');
+    if (target) {
+      const initialUrl = target.thumbnailDataUrl || target.imageDataUrl;
+      const info = estimateDataUrlInfo(initialUrl);
+      setRawImageDataUrl(initialUrl);
+      setImageDataUrl(initialUrl);
+      setThumbDataUrl(target.thumbnailDataUrl);
+      setRawCompressionInfo(info);
+      setCompressionInfo(info);
+      setCategory(target.category);
+      setColor(target.color);
+      setName(target.name);
+      setSeasons(target.seasons);
+      setNote(target.note ?? '');
     } else {
       setRawImageDataUrl('');
       setImageDataUrl('');
+      setThumbDataUrl(undefined);
+      setRawCompressionInfo(null);
+      setCompressionInfo(null);
       setCategory(defaultCategory);
       setColor('white');
       setName('');
@@ -120,7 +233,6 @@ export function ItemFormModal({
       setNote('');
     }
 
-    setCompressionInfo(null);
     setIsCompressing(false);
     setIsProcessing(false);
     setIsSubmitting(false);
@@ -128,26 +240,83 @@ export function ItemFormModal({
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [isOpen, initialItem, defaultCategory]);
+  }, [isOpen, initialItemId, defaultCategory, cancelInFlightProcess]);
+
+  // 編輯模式下非同步取得原解析度照片（避免用縮圖進行影像處理或覆蓋原圖）
+  useEffect(() => {
+    if (!isOpen || !initialItemId || !getItemFullImage) return;
+    const target = initialItemRef.current;
+    if (!target || target.hasFullImage === false) return;
+    const initialSrc = target.thumbnailDataUrl || target.imageDataUrl;
+    if (initialSrc.startsWith('data:image/svg+xml')) return;
+
+    let cancelled = false;
+    void getItemFullImage(initialItemId)
+      .then((fullUrl) => {
+        if (cancelled || !fullUrl || userReplacedPhotoRef.current) return;
+        const info = estimateDataUrlInfo(fullUrl);
+        setRawImageDataUrl(fullUrl);
+        setImageDataUrl(fullUrl);
+        setRawCompressionInfo(info);
+        setCompressionInfo(info);
+      })
+      .catch(() => {
+        // 載入失敗時維持現有縮圖
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, initialItemId, getItemFullImage]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    lockBodyScroll();
+    return () => unlockBodyScroll();
+  }, [isOpen]);
+
+  useEffect(() => () => cancelInFlightProcess(), [cancelInFlightProcess]);
+
+  const hasUnsavedChanges = useCallback(() => {
+    if (isEditMode) return dirtyMetaRef.current || photoDirty;
+    return Boolean(imageDataUrl || name.trim() || note.trim() || seasons.length > 0);
+  }, [isEditMode, photoDirty, imageDataUrl, name, note, seasons.length]);
+
+  const requestClose = useCallback(() => {
+    if (isSubmitting) return;
+    if (hasUnsavedChanges()) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onClose();
+  }, [isSubmitting, hasUnsavedChanges, onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !isSubmitting) {
-        onClose();
+      if (e.key === 'Escape') {
+        if (confirmDiscard) {
+          setConfirmDiscard(false);
+        } else {
+          requestClose();
+        }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isSubmitting, onClose]);
+  }, [isOpen, confirmDiscard, requestClose]);
 
   if (!isOpen) return null;
 
-  const isSvg = imageDataUrl.startsWith('data:image/svg+xml');
+  const isSvg = (rawImageDataUrl || imageDataUrl).startsWith('data:image/svg+xml');
   const autoNamePreview = `${COLOR_LABEL_MAP[color]}${CATEGORY_LABEL_MAP[category]}`;
   const isBusy = isCompressing || isProcessing || isSubmitting;
   const isSaveDisabled = isBusy || !imageDataUrl;
+  const previewSrc = compareOriginal && rawImageDataUrl ? rawImageDataUrl : imageDataUrl;
 
+  /**
+   * 具備 reqId 與 AbortController 取消機制的後處理函式，回傳是否成功套用。
+   */
   async function runPostProcess(
     source: string,
     opts: {
@@ -155,65 +324,117 @@ export function ItemFormModal({
       profile: LightingProfile | null;
       useRemoveBg: boolean;
       tolerance: number;
+      successMessage?: string;
     }
-  ) {
-    if (!source || source.startsWith('data:image/svg+xml')) return;
+  ): Promise<boolean> {
+    if (!source || source.startsWith('data:image/svg+xml')) return false;
+
+    cancelInFlightProcess();
+    const reqId = processReqIdRef.current;
 
     if (!opts.useLighting && !opts.useRemoveBg) {
       setImageDataUrl(source);
-      return;
+      setCompressionInfo(rawCompressionInfo ?? estimateDataUrlInfo(source));
+      setThumbDataUrl(undefined);
+      setIsProcessing(false);
+      if (opts.successMessage) setStatusNote(opts.successMessage);
+      return true;
     }
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsProcessing(true);
     setErrorMsg(null);
+
     try {
       const result = await processImageDataUrl(source, {
         lightingProfile: opts.useLighting ? opts.profile : null,
         removeBackground: opts.useRemoveBg,
         bgTolerance: opts.tolerance,
+        generateThumb: false,
+        signal: controller.signal,
       });
+
+      if (processReqIdRef.current !== reqId) return false;
+
       setImageDataUrl(result.dataUrl);
+      setThumbDataUrl(result.thumbDataUrl);
       setCompressionInfo({
         sizeKB: result.sizeKB,
         format: result.format,
       });
+      setPhotoDirty(true);
+      if (opts.successMessage) setStatusNote(opts.successMessage);
+      return true;
     } catch (err) {
+      if (isAbortError(err) || processReqIdRef.current !== reqId) return false;
       setErrorMsg(err instanceof Error ? err.message : '圖片處理失敗，請稍後再試。');
+      return false;
     } finally {
-      setIsProcessing(false);
+      if (processReqIdRef.current === reqId) {
+        abortControllerRef.current = null;
+        setIsProcessing(false);
+      }
     }
   }
 
-  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  async function processIncomingFile(file: File) {
+    if (!file.type.startsWith('image/')) {
+      setErrorMsg('請選擇圖片檔案（JPG、PNG、WebP 等格式）。');
+      return;
+    }
+
+    cancelInFlightProcess();
+    const reqId = processReqIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    userReplacedPhotoRef.current = true;
 
     setIsCompressing(true);
     setIsPickingWhite(false);
+    setPickedMarker(null);
+    setCompareOriginal(false);
     setErrorMsg(null);
     setStatusNote(null);
+    setWarningNote(null);
     setCompressionInfo(null);
 
     try {
-      const result = await compressImageFile(file);
-      setRawImageDataUrl(result.dataUrl);
-      setCompressionInfo({
-        sizeKB: result.sizeKB,
-        format: result.format,
-      });
-
       const savedProfile = loadLightingProfile();
       setLightingProfile(savedProfile);
-      const shouldApplyLight = Boolean(savedProfile);
+      // 保留使用者先前是否手動關閉燈光校正的偏好
+      const shouldApplyLight = Boolean(savedProfile) && !userDisabledLighting;
       setApplyLighting(shouldApplyLight);
 
+      // 單次解碼 + 壓縮取得乾淨原圖
+      const rawResult = await processImageFile(file, {
+        generateThumb: !shouldApplyLight && !removeBg,
+        signal: controller.signal,
+      });
+
+      if (processReqIdRef.current !== reqId) return;
+
+      const rawInfo: CompressionInfo = {
+        sizeKB: rawResult.sizeKB,
+        format: rawResult.format,
+      };
+      setRawImageDataUrl(rawResult.dataUrl);
+      setRawCompressionInfo(rawInfo);
+      setPhotoDirty(true);
+
       if (shouldApplyLight || removeBg) {
-        const processed = await processImageDataUrl(result.dataUrl, {
+        const processed = await processImageDataUrl(rawResult.dataUrl, {
           lightingProfile: shouldApplyLight ? savedProfile : null,
           removeBackground: removeBg,
           bgTolerance,
+          generateThumb: true,
+          signal: controller.signal,
         });
+
+        if (processReqIdRef.current !== reqId) return;
+
         setImageDataUrl(processed.dataUrl);
+        setThumbDataUrl(processed.thumbDataUrl);
         setCompressionInfo({
           sizeKB: processed.sizeKB,
           format: processed.format,
@@ -222,24 +443,44 @@ export function ItemFormModal({
           setStatusNote('已自動套用你記住的房間燈光校正');
         }
       } else {
-        setImageDataUrl(result.dataUrl);
+        setImageDataUrl(rawResult.dataUrl);
+        setThumbDataUrl(rawResult.thumbDataUrl);
+        setCompressionInfo(rawInfo);
       }
     } catch (err) {
+      if (isAbortError(err) || processReqIdRef.current !== reqId) return;
       setErrorMsg(
         err instanceof Error
           ? err.message
           : '無法處理這張照片，請改選其他 JPG、PNG 或 WebP 圖片。'
       );
     } finally {
-      setIsCompressing(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
+      if (processReqIdRef.current === reqId) {
+        abortControllerRef.current = null;
+        setIsCompressing(false);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
       }
     }
   }
 
+  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    void processIncomingFile(file);
+  }
+
+  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsDragOver(false);
+    if (isBusy) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) void processIncomingFile(file);
+  }
+
   async function handlePickWhitePoint(e: React.MouseEvent<HTMLImageElement>) {
-    if (!isPickingWhite || !rawImageDataUrl || isSvg) return;
+    if (!isPickingWhite || !rawImageDataUrl || isSvg || isProcessing) return;
     const imgEl = previewImgRef.current;
     if (!imgEl) return;
 
@@ -265,38 +506,57 @@ export function ItemFormModal({
 
     if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return;
 
+    setPickedMarker({
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100,
+    });
     setIsPickingWhite(false);
-    setIsProcessing(true);
+    setCompareOriginal(false);
+    setWarningNote(null);
+    setStatusNote(null);
     setErrorMsg(null);
+    setIsProcessing(true);
+
+    cancelInFlightProcess();
+    const reqId = processReqIdRef.current;
+
     try {
-      const profile = await sampleWhitePointFromDataUrl(rawImageDataUrl, normX, normY);
+      const { profile, warning } = await sampleWhitePointDetailed(rawImageDataUrl, normX, normY);
+      if (processReqIdRef.current !== reqId) return;
+
       saveLightingProfile(profile);
       setLightingProfile(profile);
       setApplyLighting(true);
+      setUserDisabledLighting(false);
+      setWarningNote(warning ?? null);
+
       await runPostProcess(rawImageDataUrl, {
         useLighting: true,
         profile,
         useRemoveBg: removeBg,
         tolerance: bgTolerance,
+        successMessage: describeLightingTint(profile),
       });
-      setStatusNote(describeLightingTint(profile));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '色彩校正失敗，請再點一次白紙區域。');
-    } finally {
+      if (processReqIdRef.current !== reqId) return;
       setIsProcessing(false);
+      setErrorMsg(err instanceof Error ? err.message : '色彩校正失敗，請再點一次白紙區域。');
     }
   }
 
   async function handleToggleLighting() {
-    if (!lightingProfile || !rawImageDataUrl) return;
+    if (!lightingProfile || !rawImageDataUrl || isSvg) return;
     const next = !applyLighting;
     setApplyLighting(next);
-    setStatusNote(next ? '已開啟房間燈光校正' : '已關閉燈光校正，顯示原色');
+    setUserDisabledLighting(!next);
+    setCompareOriginal(false);
+    setPhotoDirty(true);
     await runPostProcess(rawImageDataUrl, {
       useLighting: next,
       profile: lightingProfile,
       useRemoveBg: removeBg,
       tolerance: bgTolerance,
+      successMessage: next ? '已開啟房間燈光校正' : '已關閉燈光校正，顯示原色',
     });
   }
 
@@ -304,19 +564,22 @@ export function ItemFormModal({
     if (!rawImageDataUrl || isSvg) return;
     const next = !removeBg;
     setRemoveBg(next);
-    setStatusNote(next ? '已去除純色背景，可微調強度' : '已還原背景');
+    setCompareOriginal(false);
+    setPhotoDirty(true);
     await runPostProcess(rawImageDataUrl, {
       useLighting: applyLighting,
       profile: lightingProfile,
       useRemoveBg: next,
       tolerance: bgTolerance,
+      successMessage: next ? '已去除純色背景，可微調強度' : '已還原背景',
     });
   }
 
-  async function handleToleranceChange(val: number) {
+  function handleToleranceSelect(val: number) {
     setBgTolerance(val);
     if (!removeBg || !rawImageDataUrl || isSvg) return;
-    await runPostProcess(rawImageDataUrl, {
+    setCompareOriginal(false);
+    void runPostProcess(rawImageDataUrl, {
       useLighting: applyLighting,
       profile: lightingProfile,
       useRemoveBg: true,
@@ -324,13 +587,39 @@ export function ItemFormModal({
     });
   }
 
-  async function handleResetPhotoTools() {
+  function handleToleranceSlider(val: number) {
+    setBgTolerance(val);
+    if (!removeBg || !rawImageDataUrl || isSvg) return;
+    if (toleranceTimerRef.current !== null) {
+      window.clearTimeout(toleranceTimerRef.current);
+    }
+    toleranceTimerRef.current = window.setTimeout(() => {
+      toleranceTimerRef.current = null;
+      void runPostProcess(rawImageDataUrl, {
+        useLighting: applyLighting,
+        profile: lightingProfile,
+        useRemoveBg: true,
+        tolerance: val,
+      });
+    }, 120);
+  }
+
+  function handleResetPhotoTools() {
+    cancelInFlightProcess();
+    setIsProcessing(false);
     setIsPickingWhite(false);
+    setPickedMarker(null);
     setApplyLighting(false);
+    setUserDisabledLighting(true);
     setRemoveBg(false);
+    setCompareOriginal(false);
+    setWarningNote(null);
     setStatusNote('已還原成未處理的原始照片');
     if (rawImageDataUrl) {
       setImageDataUrl(rawImageDataUrl);
+      setThumbDataUrl(undefined);
+      setCompressionInfo(rawCompressionInfo ?? estimateDataUrlInfo(rawImageDataUrl));
+      setPhotoDirty(isEditMode ? userReplacedPhotoRef.current : true);
     }
   }
 
@@ -338,8 +627,10 @@ export function ItemFormModal({
     clearLightingProfile();
     setLightingProfile(null);
     setApplyLighting(false);
+    setPickedMarker(null);
+    setWarningNote(null);
     setStatusNote('已清除舊的房間燈光紀錄');
-    if (rawImageDataUrl) {
+    if (rawImageDataUrl && !isSvg) {
       void runPostProcess(rawImageDataUrl, {
         useLighting: false,
         profile: null,
@@ -350,13 +641,13 @@ export function ItemFormModal({
   }
 
   function toggleSeason(target: Season) {
+    dirtyMetaRef.current = true;
     setSeasons((prev) =>
       prev.includes(target) ? prev.filter((s) => s !== target) : [...prev, target]
     );
   }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function saveItem(addAnother: boolean) {
     if (isSaveDisabled) return;
 
     const finalName = name.trim() || autoNamePreview;
@@ -366,26 +657,58 @@ export function ItemFormModal({
     setErrorMsg(null);
 
     try {
-      if (isEditMode && initialItem && onSubmitEdit) {
-        await onSubmitEdit(initialItem.id, {
+      if (isEditMode && initialItemId && onSubmitEdit) {
+        const patch: UpdateClothingItemPatch = {
           name: finalName,
           category,
           color,
           seasons,
-          imageDataUrl,
           note: trimmedNote,
-        });
+        };
+        // 僅在照片確實變更時才寫入影像與縮圖，避免覆蓋 item_images 原圖
+        if (photoDirty) {
+          patch.imageDataUrl = imageDataUrl;
+          patch.thumbnailDataUrl =
+            thumbDataUrl ??
+            (isSvg ? imageDataUrl : await generateThumbnailDataUrl(imageDataUrl, 320));
+        }
+        await onSubmitEdit(initialItemId, patch);
+        onClose();
       } else {
+        const finalThumb =
+          thumbDataUrl ??
+          (isSvg ? imageDataUrl : await generateThumbnailDataUrl(imageDataUrl, 320));
         await onSubmitAdd({
           name: finalName,
           category,
           color,
           seasons,
           imageDataUrl,
+          thumbnailDataUrl: finalThumb,
           note: trimmedNote || undefined,
         });
+
+        if (addAnother) {
+          cancelInFlightProcess();
+          userReplacedPhotoRef.current = false;
+          dirtyMetaRef.current = false;
+          setRawImageDataUrl('');
+          setImageDataUrl('');
+          setThumbDataUrl(undefined);
+          setRawCompressionInfo(null);
+          setCompressionInfo(null);
+          setPhotoDirty(false);
+          setName('');
+          setNote('');
+          setPickedMarker(null);
+          setCompareOriginal(false);
+          setIsPickingWhite(false);
+          setWarningNote(null);
+          setStatusNote(`已收進「${finalName}」，可繼續新增下一件！`);
+        } else {
+          onClose();
+        }
       }
-      onClose();
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -399,22 +722,25 @@ export function ItemFormModal({
     }
   }
 
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void saveItem(false);
+  }
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[1px] sm:items-center sm:p-4"
-      onClick={() => {
-        if (!isSubmitting) onClose();
-      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      onClick={requestClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="item-form-modal-title"
     >
       <div
-        className="pb-safe max-h-[92vh] w-full overflow-y-auto rounded-t-2xl bg-[#F8F7F4] text-[#242422] shadow-xl sm:max-w-lg sm:rounded-2xl"
+        className="pb-safe flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-[#F8F7F4] text-[#242422] shadow-xl sm:max-w-lg sm:rounded-2xl md:max-w-3xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E8E5DE] bg-[#F8F7F4]/95 px-5 py-4 backdrop-blur-sm">
+        {/* Fixed Header */}
+        <div className="flex shrink-0 items-center justify-between border-b border-[#E5E2DC] bg-[#F8F7F4] px-5 py-3.5">
           <div>
             <h2 id="item-form-modal-title" className="text-base font-semibold text-[#242422]">
               {isEditMode ? '編輯衣物資訊' : '新增衣物'}
@@ -426,385 +752,537 @@ export function ItemFormModal({
           <button
             type="button"
             disabled={isSubmitting}
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="關閉表單"
-            className="rounded-lg p-1.5 text-[#75726A] transition-colors hover:bg-[#EAE6DF] hover:text-[#242422] disabled:opacity-40"
+            className="rounded-lg p-1.5 text-[#6E6D68] transition-colors hover:bg-[#EAE6DF] hover:text-[#242422] disabled:opacity-40"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5 p-5">
-          {/* Error Banner */}
-          {errorMsg && (
-            <div className="rounded-xl border border-[#E6C5C1] bg-[#F9ECEA] px-3.5 py-2.5 text-xs leading-relaxed text-[#A6443E]">
-              {errorMsg}
+        {/* Unsaved Changes Inline Confirm */}
+        {confirmDiscard && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E6C5C1] bg-[#F9ECEA] px-5 py-2.5 text-xs text-[#A6443E]">
+            <span className="font-medium">有尚未儲存的內容，確定要離開嗎？</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDiscard(false)}
+                className="rounded-lg border border-[#E5E2DC] bg-white px-3 py-1 text-xs font-medium text-[#242422]"
+              >
+                繼續編輯
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDiscard(false);
+                  onClose();
+                }}
+                className="rounded-lg bg-[#A6443E] px-3 py-1 text-xs font-medium text-white"
+              >
+                捨棄變更
+              </button>
             </div>
-          )}
+          </div>
+        )}
 
-          {/* 1. Photo Input */}
-          <div>
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <label className="text-xs font-semibold text-[#242422]">
-                衣物照片 <span className="text-[#A6443E]">*</span>
-              </label>
-              {(isCompressing || isProcessing) && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D4A3E]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  {isCompressing ? '正在壓縮最佳化…' : '套用影像處理中…'}
-                </span>
-              )}
-              {!isCompressing && !isProcessing && compressionInfo && (
-                <span className="rounded-full bg-[#EAE6DF] px-2 py-0.5 text-[11px] font-medium text-[#2D4A3E]">
-                  {compressionInfo.sizeKB} KB ({compressionInfo.format.toUpperCase()})
-                </span>
-              )}
-            </div>
+        {/* Scrollable Form Body */}
+        <form
+          id="item-form"
+          onSubmit={handleSubmit}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <div className="min-h-0 flex-1 overflow-y-auto p-5">
+            {errorMsg && (
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-[#E6C5C1] bg-[#F9ECEA] px-3.5 py-2.5 text-xs leading-relaxed text-[#A6443E]"
+              >
+                {errorMsg}
+              </div>
+            )}
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleFileChange}
-            />
-
-            {imageDataUrl ? (
-              <div className="space-y-2.5">
-                <div
-                  className={`relative overflow-hidden rounded-2xl border bg-white ${
-                    isPickingWhite
-                      ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/25'
-                      : 'border-[#E8E5DE]'
-                  }`}
-                >
-                  <div
-                    className={`flex aspect-[4/3] w-full items-center justify-center ${
-                      removeBg
-                        ? 'bg-[radial-gradient(#E2DFD7_1px,transparent_1px)] [background-size:12px_12px] bg-[#F8F7F4]'
-                        : 'bg-[#F8F7F4]'
-                    }`}
-                  >
-                    <img
-                      ref={previewImgRef}
-                      src={imageDataUrl}
-                      alt="衣物預覽"
-                      onClick={(e) => void handlePickWhitePoint(e)}
-                      className={`h-full w-full object-contain ${
-                        isSvg ? 'p-4' : isPickingWhite ? 'cursor-crosshair' : ''
-                      }`}
-                    />
-                  </div>
-
-                  {isPickingWhite && (
-                    <div className="pointer-events-none absolute inset-x-3 top-3 rounded-xl bg-[#2D4A3E]/90 px-3 py-2 text-center text-xs font-medium text-white shadow-sm">
-                      請直接點一下照片中的「白紙或白牆」來校正房間燈光
-                    </div>
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] md:items-start">
+              {/* Left Column: Photo + Image Tools */}
+              <div
+                className="space-y-2.5 md:sticky md:top-0"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragOver(true);
+                }}
+                onDragLeave={() => setIsDragOver(false)}
+                onDrop={handleDrop}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-[#242422]">
+                    衣物照片 <span className="text-[#A6443E]">*</span>
+                  </label>
+                  {(isCompressing || isProcessing) && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D4A3E]">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      {isCompressing ? '正在壓縮最佳化…' : '套用影像處理中…'}
+                    </span>
                   )}
+                  {!isCompressing && !isProcessing && compressionInfo && (
+                    <span className="rounded-full bg-[#EAE6DF] px-2 py-0.5 text-[11px] font-medium text-[#2D4A3E]">
+                      {compressionInfo.sizeKB} KB ({compressionInfo.format.toUpperCase()})
+                    </span>
+                  )}
+                </div>
 
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleFileChange}
+                />
+
+                {imageDataUrl ? (
+                  <div className="space-y-2.5">
+                    <div
+                      className={`relative overflow-hidden rounded-2xl border bg-white ${
+                        isDragOver
+                          ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/30'
+                          : isPickingWhite
+                            ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/25'
+                            : 'border-[#E5E2DC]'
+                      }`}
+                    >
+                      <div
+                        className={`relative flex aspect-[4/3] w-full items-center justify-center ${
+                          removeBg && !compareOriginal ? 'checkerboard-bg' : 'bg-[#F8F7F4]'
+                        }`}
+                      >
+                        <img
+                          ref={previewImgRef}
+                          src={previewSrc}
+                          alt="衣物預覽"
+                          onClick={(e) => void handlePickWhitePoint(e)}
+                          className={`h-full w-full object-contain ${
+                            isSvg ? 'p-4' : isPickingWhite ? 'cursor-crosshair' : ''
+                          }`}
+                        />
+
+                        {/* White-point sampled marker */}
+                        {pickedMarker && applyLighting && !compareOriginal && (
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[#2D4A3E]/40 shadow"
+                            style={{ left: `${pickedMarker.x}%`, top: `${pickedMarker.y}%` }}
+                          />
+                        )}
+                      </div>
+
+                      {isPickingWhite && (
+                        <div className="pointer-events-none absolute inset-x-3 top-3 rounded-xl bg-[#2D4A3E]/95 px-3 py-2 text-center text-xs font-medium text-white shadow-sm">
+                          請直接點一下照片中的「白紙或白牆」來校正房間燈光
+                        </div>
+                      )}
+
+                      {compareOriginal && (
+                        <div className="pointer-events-none absolute left-3 top-3 rounded-full bg-[#242422]/80 px-2.5 py-1 text-[11px] font-medium text-white">
+                          原圖對比中
+                        </div>
+                      )}
+
+                      <div className="absolute bottom-3 right-3 flex items-center gap-1.5">
+                        {(applyLighting || removeBg) && !isSvg && (
+                          <button
+                            type="button"
+                            onPointerDown={() => setCompareOriginal(true)}
+                            onPointerUp={() => setCompareOriginal(false)}
+                            onPointerLeave={() => setCompareOriginal(false)}
+                            onPointerCancel={() => setCompareOriginal(false)}
+                            aria-label="按住對比原圖"
+                            className="inline-flex items-center gap-1 rounded-full border border-[#E5E2DC] bg-white/95 px-2.5 py-1.5 text-[11px] font-medium text-[#242422] shadow-xs hover:bg-[#EAE6DF]"
+                          >
+                            <Eye className="h-3.5 w-3.5 text-[#6E6D68]" />
+                            <span>按住看原圖</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isSubmitting || isCompressing}
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E2DC] bg-white/95 px-3 py-1.5 text-xs font-medium text-[#242422] shadow-xs transition-colors hover:bg-[#EAE6DF] disabled:opacity-50"
+                        >
+                          <Camera className="h-3.5 w-3.5 text-[#2D4A3E]" />
+                          <span>更換</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Quick Photo Tools */}
+                    {!isSvg && (
+                      <div className="space-y-2.5 rounded-2xl border border-[#E5E2DC] bg-white p-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isCompressing || isSubmitting}
+                            onClick={() => void handleToggleRemoveBg()}
+                            aria-pressed={removeBg}
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                              removeBg
+                                ? 'border-[#2D4A3E] bg-[#2D4A3E] text-white'
+                                : 'border-[#E5E2DC] bg-[#F8F7F4] text-[#242422] hover:bg-[#EAE6DF]'
+                            }`}
+                          >
+                            <Eraser className="h-3.5 w-3.5" />
+                            <span>{removeBg ? '已去背' : '純色去背'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isCompressing || isSubmitting}
+                            onClick={() => {
+                              setIsPickingWhite((prev) => !prev);
+                              setStatusNote(null);
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                              isPickingWhite
+                                ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
+                                : 'border-[#E5E2DC] bg-[#F8F7F4] text-[#242422] hover:bg-[#EAE6DF]'
+                            }`}
+                          >
+                            <Pipette className="h-3.5 w-3.5 text-[#2D4A3E]" />
+                            <span>{isPickingWhite ? '取消選取' : '點白紙校正燈光'}</span>
+                          </button>
+
+                          {(applyLighting || removeBg) && (
+                            <button
+                              type="button"
+                              disabled={isCompressing || isSubmitting}
+                              onClick={handleResetPhotoTools}
+                              className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[#6E6D68] hover:bg-[#EAE6DF] hover:text-[#242422]"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>原圖</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Saved Room Lighting Toggle */}
+                        {lightingProfile && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F7F4] px-3 py-2 text-xs">
+                            <button
+                              type="button"
+                              disabled={isCompressing || isSubmitting}
+                              onClick={() => void handleToggleLighting()}
+                              className="inline-flex items-center gap-1.5 text-left font-medium text-[#242422]"
+                            >
+                              <Sun
+                                className={`h-3.5 w-3.5 ${
+                                  applyLighting ? 'text-[#2D4A3E]' : 'text-[#75726A]'
+                                }`}
+                              />
+                              <span>
+                                {applyLighting ? '已套用房間燈光校正' : '點擊套用房間燈光校正'}
+                              </span>
+                              <span
+                                className="h-3 w-3 rounded-full border border-[#CFCAC0]"
+                                style={{ backgroundColor: lightingProfile.sampledHex }}
+                                title="記錄的白點燈光色"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleClearLightingProfile}
+                              className="text-[11px] text-[#75726A] underline underline-offset-2 hover:text-[#A6443E]"
+                            >
+                              清除
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Remove BG Tolerance Presets + Slider */}
+                        {removeBg && (
+                          <div className="space-y-2 rounded-xl bg-[#F8F7F4] p-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[#6E6D68]">去背強度：{bgTolerance}</span>
+                              <div className="flex items-center gap-1.5">
+                                {TOLERANCE_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.value}
+                                    type="button"
+                                    disabled={isCompressing || isSubmitting}
+                                    onClick={() => handleToleranceSelect(preset.value)}
+                                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                                      bgTolerance === preset.value
+                                        ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
+                                        : 'border-[#E5E2DC] bg-white text-[#6E6D68] hover:bg-[#EAE6DF]'
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              min={12}
+                              max={64}
+                              step={2}
+                              value={bgTolerance}
+                              aria-label="調整去背強度"
+                              onChange={(e) => handleToleranceSlider(Number(e.target.value))}
+                              className="w-full accent-[#2D4A3E]"
+                            />
+                          </div>
+                        )}
+
+                        {warningNote && (
+                          <p role="status" className="text-[11px] text-[#C27D38]">
+                            提醒：{warningNote}
+                          </p>
+                        )}
+
+                        {statusNote && (
+                          <p role="status" className="text-[11px] text-[#2D4A3E]">
+                            {statusNote}
+                          </p>
+                        )}
+
+                        {!lightingProfile && !removeBg && !statusNote && !warningNote && (
+                          <p className="text-[11px] leading-relaxed text-[#75726A]">
+                            小撇步：鋪在淺色床單或白牆拍，點「純色去背」效果最好；第一次在旁放張白紙並點「點白紙校正燈光」，之後會自動記住你的房間光線！
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() => fileInputRef.current?.click()}
-                    className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-[#E8E5DE] bg-white/95 px-3 py-1.5 text-xs font-medium text-[#242422] shadow-sm backdrop-blur-sm transition-colors hover:bg-[#EAE6DF] disabled:opacity-50"
+                    className={`flex aspect-[4/3] w-full flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed bg-white px-4 text-center transition-colors disabled:opacity-60 ${
+                      isDragOver
+                        ? 'border-[#2D4A3E] bg-[#EEF3F0]/50'
+                        : 'border-[#CFCAC0] hover:border-[#2D4A3E] hover:bg-[#FAF9F6]'
+                    }`}
                   >
-                    <Camera className="h-3.5 w-3.5 text-[#2D4A3E]" />
-                    <span>更換照片</span>
-                  </button>
-                </div>
-
-                {/* Quick Photo Tools: Room Lighting Calibration & Simple Bg Removal */}
-                {!isSvg && (
-                  <div className="rounded-2xl border border-[#E8E5DE] bg-white p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleToggleRemoveBg()}
-                        aria-pressed={removeBg}
-                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
-                          removeBg
-                            ? 'border-[#2D4A3E] bg-[#2D4A3E] text-white'
-                            : 'border-[#E8E5DE] bg-[#F8F7F4] text-[#242422] hover:bg-[#EAE6DF]'
-                        }`}
-                      >
-                        <Eraser className="h-3.5 w-3.5" />
-                        <span>{removeBg ? '已去背' : '純色去背'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          setIsPickingWhite((prev) => !prev);
-                          setStatusNote(null);
-                        }}
-                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
-                          isPickingWhite
-                            ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
-                            : 'border-[#E8E5DE] bg-[#F8F7F4] text-[#242422] hover:bg-[#EAE6DF]'
-                        }`}
-                      >
-                        <Pipette className="h-3.5 w-3.5 text-[#2D4A3E]" />
-                        <span>{isPickingWhite ? '取消選取' : '點白紙校正燈光'}</span>
-                      </button>
-
-                      {(applyLighting || removeBg) && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleResetPhotoTools()}
-                          className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[#75726A] hover:bg-[#EAE6DF] hover:text-[#242422]"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>原圖</span>
-                        </button>
+                    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#EAE6DF] text-[#2D4A3E]">
+                      {isCompressing ? (
+                        <Loader2 className="h-6 w-6 animate-spin" />
+                      ) : (
+                        <ImagePlus className="h-6 w-6" />
                       )}
                     </div>
-
-                    {/* Saved Room Lighting Toggle */}
-                    {lightingProfile && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F7F4] px-3 py-2 text-xs">
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleLighting()}
-                          className="inline-flex items-center gap-1.5 text-left font-medium text-[#242422]"
-                        >
-                          <Sun
-                            className={`h-3.5 w-3.5 ${
-                              applyLighting ? 'text-[#2D4A3E]' : 'text-[#75726A]'
-                            }`}
-                          />
-                          <span>{applyLighting ? '已套用房間燈光校正' : '點擊套用房間燈光校正'}</span>
-                          <span
-                            className="h-3 w-3 rounded-full border border-[#CFCAC0]"
-                            style={{ backgroundColor: lightingProfile.sampledHex }}
-                            title="記錄的白點燈光色"
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleClearLightingProfile}
-                          className="text-[11px] text-[#75726A] underline underline-offset-2 hover:text-[#A6443E]"
-                        >
-                          清除
-                        </button>
+                    <div>
+                      <div className="text-sm font-medium text-[#242422]">
+                        {isCompressing ? '照片處理中…' : '點擊拍照、選相簿或拖曳圖片至此'}
                       </div>
-                    )}
-
-                    {/* Remove BG Tolerance Presets */}
-                    {removeBg && (
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="text-[#75726A]">去背強度：</span>
-                        <div className="flex items-center gap-1.5">
-                          {TOLERANCE_PRESETS.map((preset) => (
-                            <button
-                              key={preset.value}
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleToleranceChange(preset.value)}
-                              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                bgTolerance === preset.value
-                                  ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
-                                  : 'border-[#E8E5DE] bg-white text-[#75726A] hover:bg-[#EAE6DF]'
-                              }`}
-                            >
-                              {preset.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {statusNote && (
-                      <p className="text-[11px] text-[#2D4A3E]">{statusNote}</p>
-                    )}
-
-                    {!lightingProfile && !removeBg && !statusNote && (
-                      <p className="text-[11px] leading-relaxed text-[#75726A]">
-                        小撇步：鋪在淺色床單或白牆拍，點「純色去背」效果最好；第一次拍照在旁放張白紙並點「點白紙校正燈光」，之後就會自動記住你的房間光線！
+                      <p className="mt-1 text-xs text-[#75726A]">
+                        支援純色去背與房間燈光校正，自動產生高速縮圖
                       </p>
-                    )}
-                  </div>
+                    </div>
+                  </button>
+                )}
+
+                {statusNote && !imageDataUrl && (
+                  <p role="status" className="text-xs font-medium text-[#2D4A3E]">
+                    {statusNote}
+                  </p>
                 )}
               </div>
-            ) : (
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => fileInputRef.current?.click()}
-                className="flex aspect-[4/3] w-full flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed border-[#CFCAC0] bg-white px-4 text-center transition-colors hover:border-[#2D4A3E] hover:bg-[#FAF9F6] disabled:opacity-60"
-              >
-                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#EAE6DF] text-[#2D4A3E]">
-                  {isCompressing ? (
-                    <Loader2 className="h-6 w-6 animate-spin" />
-                  ) : (
-                    <ImagePlus className="h-6 w-6" />
-                  )}
-                </div>
+
+              {/* Right Column: Form Metadata */}
+              <div className="space-y-4">
+                {/* Category Pills */}
                 <div>
-                  <div className="text-sm font-medium text-[#242422]">
-                    {isCompressing ? '照片處理中…' : '點擊拍照或從相簿選擇照片'}
+                  <label className="mb-2 block text-xs font-semibold text-[#242422]">分類</label>
+                  <div className="flex flex-wrap gap-2">
+                    {CATEGORIES.map((cat) => {
+                      const selected = category === cat.value;
+                      return (
+                        <button
+                          key={cat.value}
+                          type="button"
+                          onClick={() => {
+                            dirtyMetaRef.current = true;
+                            setCategory(cat.value);
+                          }}
+                          aria-pressed={selected}
+                          className={`rounded-full border px-4 py-1.5 text-xs font-medium transition-colors ${
+                            selected
+                              ? 'border-[#2D4A3E] bg-[#2D4A3E] text-white'
+                              : 'border-[#E5E2DC] bg-white text-[#242422] hover:bg-[#EAE6DF]'
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      );
+                    })}
                   </div>
-                  <p className="mt-1 text-xs text-[#75726A]">
-                    支援純色去背與房間燈光白平衡校正，照片壓縮後存在本機
-                  </p>
                 </div>
-              </button>
-            )}
-          </div>
 
-          {/* 2. Fast Category Pills */}
-          <div>
-            <label className="mb-2 block text-xs font-semibold text-[#242422]">分類</label>
-            <div className="flex flex-wrap gap-2">
-              {CATEGORIES.map((cat) => {
-                const selected = category === cat.value;
-                return (
-                  <button
-                    key={cat.value}
-                    type="button"
-                    onClick={() => setCategory(cat.value)}
-                    className={`rounded-full border px-4 py-2 text-xs font-medium transition-colors ${
-                      selected
-                        ? 'border-[#2D4A3E] bg-[#2D4A3E] text-white'
-                        : 'border-[#E8E5DE] bg-white text-[#242422] hover:bg-[#EAE6DF]'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+                {/* Color Swatches */}
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <label className="text-xs font-semibold text-[#242422]">主要色系</label>
+                    <span className="text-xs text-[#75726A]">已選：{COLOR_LABEL_MAP[color]}</span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5 rounded-2xl border border-[#E5E2DC] bg-white p-2.5 min-[420px]:grid-cols-7">
+                    {COLORS.map((c) => {
+                      const selected = color === c.value;
+                      const isLight =
+                        c.value === 'white' || c.value === 'beige' || c.value === 'yellow';
+                      return (
+                        <button
+                          key={c.value}
+                          type="button"
+                          onClick={() => {
+                            dirtyMetaRef.current = true;
+                            setColor(c.value);
+                          }}
+                          aria-label={c.label}
+                          aria-pressed={selected}
+                          className="flex flex-col items-center gap-1 rounded-lg py-1 transition-transform active:scale-95"
+                        >
+                          <span
+                            className={`flex h-7 w-7 items-center justify-center rounded-full border transition-all ${
+                              selected ? 'ring-2 ring-[#2D4A3E] ring-offset-2' : ''
+                            }`}
+                            style={{
+                              backgroundColor: c.hex,
+                              borderColor: c.borderHex ?? 'rgba(0,0,0,0.12)',
+                            }}
+                          >
+                            {selected && (
+                              <Check
+                                className={`h-3.5 w-3.5 ${isLight ? 'text-[#242422]' : 'text-white'}`}
+                                strokeWidth={2.5}
+                              />
+                            )}
+                          </span>
+                          <span
+                            className={`text-[10px] leading-none ${
+                              selected ? 'font-semibold text-[#2D4A3E]' : 'text-[#75726A]'
+                            }`}
+                          >
+                            {c.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
-          {/* 3. Color Swatches */}
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <label className="text-xs font-semibold text-[#242422]">主要色系</label>
-              <span className="text-xs text-[#75726A]">已選：{COLOR_LABEL_MAP[color]}</span>
-            </div>
-            <div className="grid grid-cols-7 gap-2 rounded-2xl border border-[#E8E5DE] bg-white p-3">
-              {COLORS.map((c) => {
-                const selected = color === c.value;
-                const isLight = c.value === 'white' || c.value === 'beige' || c.value === 'yellow';
-                return (
-                  <button
-                    key={c.value}
-                    type="button"
-                    onClick={() => setColor(c.value)}
-                    aria-label={c.label}
-                    aria-pressed={selected}
-                    className="flex flex-col items-center gap-1 rounded-lg py-1 transition-transform active:scale-95"
-                  >
-                    <span
-                      className={`flex h-7 w-7 items-center justify-center rounded-full border transition-all ${
-                        selected ? 'ring-2 ring-[#2D4A3E] ring-offset-2' : ''
-                      }`}
-                      style={{
-                        backgroundColor: c.hex,
-                        borderColor: c.borderHex ?? 'rgba(0,0,0,0.12)',
-                      }}
+                {/* Optional Name */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="clothing-name-input"
+                      className="text-xs font-semibold text-[#242422]"
                     >
-                      {selected && (
-                        <Check
-                          className={`h-3.5 w-3.5 ${isLight ? 'text-[#242422]' : 'text-white'}`}
-                          strokeWidth={2.5}
-                        />
-                      )}
-                    </span>
-                    <span
-                      className={`text-[10px] leading-none ${
-                        selected ? 'font-semibold text-[#2D4A3E]' : 'text-[#75726A]'
-                      }`}
+                      單品名稱 <span className="font-normal text-[#75726A]">（選填）</span>
+                    </label>
+                    <span className="text-[11px] text-[#75726A]">{name.length}/50</span>
+                  </div>
+                  <input
+                    id="clothing-name-input"
+                    type="text"
+                    value={name}
+                    onChange={(e) => {
+                      dirtyMetaRef.current = true;
+                      setName(e.target.value);
+                    }}
+                    maxLength={50}
+                    placeholder={`不填將自動命名（如：${autoNamePreview}）`}
+                    className="w-full rounded-xl border border-[#E5E2DC] bg-white px-3.5 py-2.5 text-sm text-[#242422] placeholder:text-[#75726A]/70 focus:border-[#2D4A3E] focus:outline-none"
+                  />
+                </div>
+
+                {/* Optional Season Multi-Select */}
+                <div>
+                  <label className="mb-2 block text-xs font-semibold text-[#242422]">
+                    適合季節 <span className="font-normal text-[#75726A]">（選填，可複選）</span>
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {SEASONS.map((s) => {
+                      const selected = seasons.includes(s.value);
+                      return (
+                        <button
+                          key={s.value}
+                          type="button"
+                          onClick={() => toggleSeason(s.value)}
+                          aria-pressed={selected}
+                          className={`rounded-xl border py-2 text-xs font-medium transition-colors ${
+                            selected
+                              ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
+                              : 'border-[#E5E2DC] bg-white text-[#6E6D68] hover:bg-[#EAE6DF]'
+                          }`}
+                        >
+                          {s.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Optional Note */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="clothing-note-input"
+                      className="text-xs font-semibold text-[#242422]"
                     >
-                      {c.label}
-                    </span>
-                  </button>
-                );
-              })}
+                      備註 <span className="font-normal text-[#75726A]">（選填）</span>
+                    </label>
+                    <span className="text-[11px] text-[#75726A]">{note.length}/200</span>
+                  </div>
+                  <textarea
+                    id="clothing-note-input"
+                    rows={3}
+                    value={note}
+                    onChange={(e) => {
+                      dirtyMetaRef.current = true;
+                      setNote(e.target.value);
+                    }}
+                    maxLength={200}
+                    placeholder="例如：材質、洗滌注意事項或常搭單品…"
+                    className="w-full resize-none rounded-xl border border-[#E5E2DC] bg-white px-3.5 py-2.5 text-sm text-[#242422] placeholder:text-[#75726A]/70 focus:border-[#2D4A3E] focus:outline-none"
+                  />
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* 4. Optional Name */}
-          <div>
-            <label htmlFor="clothing-name-input" className="mb-1.5 block text-xs font-semibold text-[#242422]">
-              單品名稱 <span className="font-normal text-[#75726A]">（選填）</span>
-            </label>
-            <input
-              id="clothing-name-input"
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              maxLength={50}
-              placeholder={`不填將自動命名（如：${autoNamePreview}）`}
-              className="w-full rounded-xl border border-[#E8E5DE] bg-white px-3.5 py-2.5 text-sm text-[#242422] placeholder:text-[#75726A]/70 focus:border-[#2D4A3E] focus:outline-none"
-            />
-          </div>
-
-          {/* 5. Optional Season Multi-Select */}
-          <div>
-            <label className="mb-2 block text-xs font-semibold text-[#242422]">
-              適合季節 <span className="font-normal text-[#75726A]">（選填，可複選）</span>
-            </label>
-            <div className="grid grid-cols-4 gap-2">
-              {SEASONS.map((s) => {
-                const selected = seasons.includes(s.value);
-                return (
-                  <button
-                    key={s.value}
-                    type="button"
-                    onClick={() => toggleSeason(s.value)}
-                    className={`rounded-xl border py-2 text-xs font-medium transition-colors ${
-                      selected
-                        ? 'border-[#2D4A3E] bg-[#EEF3F0] text-[#2D4A3E]'
-                        : 'border-[#E8E5DE] bg-white text-[#75726A] hover:bg-[#EAE6DF]'
-                    }`}
-                  >
-                    {s.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 6. Optional Note */}
-          <div>
-            <label htmlFor="clothing-note-input" className="mb-1.5 block text-xs font-semibold text-[#242422]">
-              備註 <span className="font-normal text-[#75726A]">（選填）</span>
-            </label>
-            <textarea
-              id="clothing-note-input"
-              rows={2}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              maxLength={200}
-              placeholder="例如：材質、洗滌注意事項或常搭單品…"
-              className="w-full resize-none rounded-xl border border-[#E8E5DE] bg-white px-3.5 py-2.5 text-sm text-[#242422] placeholder:text-[#75726A]/70 focus:border-[#2D4A3E] focus:outline-none"
-            />
-          </div>
-
-          {/* Submit */}
-          <div className="pt-1">
-            <button
-              type="submit"
-              disabled={isSaveDisabled}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#2D4A3E] px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-[#243C32] disabled:cursor-not-allowed disabled:bg-[#EAE6DF] disabled:text-[#75726A]"
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>儲存中…</span>
-                </>
-              ) : isEditMode ? (
-                <span>儲存變更</span>
-              ) : (
-                <span>收進我的衣櫃</span>
+          {/* Sticky Submit Footer */}
+          <div className="shrink-0 border-t border-[#E5E2DC] bg-[#F8F7F4] px-5 py-3.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {!isEditMode && (
+                <button
+                  type="button"
+                  disabled={isSaveDisabled}
+                  onClick={() => void saveItem(true)}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#2D4A3E] bg-white px-4 py-2.5 text-xs font-medium text-[#2D4A3E] transition-colors hover:bg-[#EEF3F0] disabled:cursor-not-allowed disabled:border-[#E5E2DC] disabled:text-[#75726A] sm:flex-none"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>儲存並繼續新增</span>
+                </button>
               )}
-            </button>
+
+              <button
+                type="submit"
+                disabled={isSaveDisabled}
+                className="flex min-w-[140px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#2D4A3E] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#233B31] disabled:cursor-not-allowed disabled:bg-[#EAE6DF] disabled:text-[#75726A]"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>儲存中…</span>
+                  </>
+                ) : isEditMode ? (
+                  <span>儲存變更</span>
+                ) : (
+                  <span>收進我的衣櫃</span>
+                )}
+              </button>
+            </div>
             {!imageDataUrl && !isCompressing && (
-              <p className="mt-2 text-center text-[11px] text-[#75726A]">
+              <p className="mt-1.5 text-center text-[11px] text-[#75726A]">
                 請先拍攝或選擇一張衣物照片即可儲存
               </p>
             )}

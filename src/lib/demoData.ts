@@ -1,114 +1,81 @@
 import type { ClothingItem, SavedOutfit } from '../types/wardrobe';
 
 function svgToDataUrl(svg: string): string {
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg.trim())}`;
+  const minified = svg
+    .trim()
+    .replace(/>\s+</g, '><')
+    .replace(/\s{2,}/g, ' ');
+  return `data:image/svg+xml;utf8,${encodeURIComponent(minified)}`;
 }
 
 function makeTopSvg(fill: string, stroke: string, collarType: 'crew' | 'collar' | 'knit'): string {
   const detail =
     collarType === 'collar'
-      ? `<path d="M98 58 L120 82 L142 58" fill="none" stroke="${stroke}" stroke-width="4" stroke-linejoin="round"/>
-         <line x1="120" y1="82" x2="120" y2="178" stroke="${stroke}" stroke-width="3" opacity="0.45"/>`
+      ? `<path d="M98 58 L120 82 L142 58" fill="none" stroke="${stroke}" stroke-width="4" stroke-linejoin="round"/><line x1="120" y1="82" x2="120" y2="178" stroke="${stroke}" stroke-width="3" opacity="0.45"/>`
       : collarType === 'knit'
-        ? `<path d="M95 58 Q120 76 145 58" fill="none" stroke="${stroke}" stroke-width="5" stroke-linecap="round"/>
-           <line x1="72" y1="184" x2="168" y2="184" stroke="${stroke}" stroke-width="3" stroke-dasharray="5 4" opacity="0.5"/>`
+        ? `<path d="M95 58 Q120 76 145 58" fill="none" stroke="${stroke}" stroke-width="5" stroke-linecap="round"/><line x1="72" y1="184" x2="168" y2="184" stroke="${stroke}" stroke-width="3" stroke-dasharray="5 4" opacity="0.5"/>`
         : `<path d="M94 58 Q120 74 146 58" fill="none" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/>`;
 
-  return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M88 54 L52 72 L36 112 L64 124 L74 96 L74 192 L166 192 L166 96 L176 124 L204 112 L188 72 L152 54 Q120 68 88 54 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  ${detail}
-</svg>
-  `);
+  return svgToDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M88 54 L52 72 L36 112 L64 124 L74 96 L74 192 L166 192 L166 96 L176 124 L204 112 L188 72 L152 54 Q120 68 88 54 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>${detail}</svg>`
+  );
 }
 
 function makeBottomSvg(fill: string, stroke: string, style: 'chinos' | 'denim' | 'skirt'): string {
   if (style === 'skirt') {
-    return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M78 50 L162 50 L186 188 L54 188 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  <rect x="78" y="44" width="84" height="14" rx="3" fill="${fill}" stroke="${stroke}" stroke-width="4"/>
-  <line x1="104" y1="62" x2="96" y2="182" stroke="${stroke}" stroke-width="2.5" opacity="0.3"/>
-  <line x1="136" y1="62" x2="144" y2="182" stroke="${stroke}" stroke-width="2.5" opacity="0.3"/>
-</svg>
-    `);
+    return svgToDataUrl(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M78 50 L162 50 L186 188 L54 188 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/><rect x="78" y="44" width="84" height="14" rx="3" fill="${fill}" stroke="${stroke}" stroke-width="4"/><line x1="104" y1="62" x2="96" y2="182" stroke="${stroke}" stroke-width="2.5" opacity="0.3"/><line x1="136" y1="62" x2="144" y2="182" stroke="${stroke}" stroke-width="2.5" opacity="0.3"/></svg>`
+    );
   }
 
   const stitch =
     style === 'denim'
       ? `<line x1="120" y1="56" x2="120" y2="108" stroke="${stroke}" stroke-width="3" stroke-dasharray="4 3" opacity="0.6"/>`
-      : `<line x1="94" y1="88" x2="88" y2="188" stroke="${stroke}" stroke-width="2.5" opacity="0.25"/>
-         <line x1="146" y1="88" x2="152" y2="188" stroke="${stroke}" stroke-width="2.5" opacity="0.25"/>`;
+      : `<line x1="94" y1="88" x2="88" y2="188" stroke="${stroke}" stroke-width="2.5" opacity="0.25"/><line x1="146" y1="88" x2="152" y2="188" stroke="${stroke}" stroke-width="2.5" opacity="0.25"/>`;
 
-  return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M74 44 L166 44 L176 194 L134 194 L120 108 L106 194 L64 194 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  <line x1="74" y1="58" x2="166" y2="58" stroke="${stroke}" stroke-width="3.5"/>
-  ${stitch}
-</svg>
-  `);
+  return svgToDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M74 44 L166 44 L176 194 L134 194 L120 108 L106 194 L64 194 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/><line x1="74" y1="58" x2="166" y2="58" stroke="${stroke}" stroke-width="3.5"/>${stitch}</svg>`
+  );
 }
 
 function makeOuterwearSvg(fill: string, stroke: string, style: 'trench' | 'cardigan'): string {
   const detail =
     style === 'trench'
-      ? `<path d="M98 50 L116 90 L102 98" fill="none" stroke="${stroke}" stroke-width="3.5" stroke-linejoin="round"/>
-         <path d="M142 50 L124 90 L138 98" fill="none" stroke="${stroke}" stroke-width="3.5" stroke-linejoin="round"/>
-         <line x1="72" y1="126" x2="168" y2="126" stroke="${stroke}" stroke-width="4"/>
-         <circle cx="110" cy="110" r="3" fill="${stroke}"/>
-         <circle cx="130" cy="110" r="3" fill="${stroke}"/>`
-      : `<path d="M96 50 L120 98 L144 50" fill="none" stroke="${stroke}" stroke-width="4" stroke-linejoin="round"/>
-         <line x1="120" y1="98" x2="120" y2="194" stroke="${stroke}" stroke-width="3.5"/>
-         <circle cx="120" cy="118" r="3" fill="${stroke}"/>
-         <circle cx="120" cy="144" r="3" fill="${stroke}"/>
-         <circle cx="120" cy="170" r="3" fill="${stroke}"/>`;
+      ? `<path d="M98 50 L116 90 L102 98" fill="none" stroke="${stroke}" stroke-width="3.5" stroke-linejoin="round"/><path d="M142 50 L124 90 L138 98" fill="none" stroke="${stroke}" stroke-width="3.5" stroke-linejoin="round"/><line x1="72" y1="126" x2="168" y2="126" stroke="${stroke}" stroke-width="4"/><circle cx="110" cy="110" r="3" fill="${stroke}"/><circle cx="130" cy="110" r="3" fill="${stroke}"/>`
+      : `<path d="M96 50 L120 98 L144 50" fill="none" stroke="${stroke}" stroke-width="4" stroke-linejoin="round"/><line x1="120" y1="98" x2="120" y2="194" stroke="${stroke}" stroke-width="3.5"/><circle cx="120" cy="118" r="3" fill="${stroke}"/><circle cx="120" cy="144" r="3" fill="${stroke}"/><circle cx="120" cy="170" r="3" fill="${stroke}"/>`;
 
-  return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M90 48 L48 66 L34 156 L58 162 L72 94 L72 196 L168 196 L168 94 L182 162 L206 156 L192 66 L150 48 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  ${detail}
-</svg>
-  `);
+  return svgToDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M90 48 L48 66 L34 156 L58 162 L72 94 L72 196 L168 196 L168 94 L182 162 L206 156 L192 66 L150 48 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>${detail}</svg>`
+  );
 }
 
 function makeShoesSvg(fill: string, stroke: string): string {
-  return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M52 146 L58 100 L92 104 L118 128 L178 136 C192 138 198 150 194 162 L48 162 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  <rect x="46" y="158" width="150" height="14" rx="5" fill="#EFECE6" stroke="${stroke}" stroke-width="4"/>
-  <line x1="108" y1="122" x2="126" y2="114" stroke="${stroke}" stroke-width="3.5" stroke-linecap="round"/>
-  <line x1="120" y1="130" x2="138" y2="122" stroke="${stroke}" stroke-width="3.5" stroke-linecap="round"/>
-</svg>
-  `);
+  return svgToDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M52 146 L58 100 L92 104 L118 128 L178 136 C192 138 198 150 194 162 L48 162 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/><rect x="46" y="158" width="150" height="14" rx="5" fill="#EFECE6" stroke="${stroke}" stroke-width="4"/><line x1="108" y1="122" x2="126" y2="114" stroke="${stroke}" stroke-width="3.5" stroke-linecap="round"/><line x1="120" y1="130" x2="138" y2="122" stroke="${stroke}" stroke-width="3.5" stroke-linecap="round"/></svg>`
+  );
 }
 
 function makeAccessorySvg(fill: string, stroke: string): string {
-  return svgToDataUrl(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
-  <rect width="240" height="240" fill="#F8F7F4"/>
-  <path d="M90 92 C90 56 150 56 150 92" fill="none" stroke="${stroke}" stroke-width="5" stroke-linecap="round"/>
-  <path d="M64 92 L176 92 L184 188 L56 188 Z"
-    fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/>
-  <line x1="88" y1="118" x2="152" y2="118" stroke="${stroke}" stroke-width="3" opacity="0.45"/>
-</svg>
-  `);
+  return svgToDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><path d="M90 92 C90 56 150 56 150 92" fill="none" stroke="${stroke}" stroke-width="5" stroke-linecap="round"/><path d="M64 92 L176 92 L184 188 L56 188 Z" fill="${fill}" stroke="${stroke}" stroke-width="4.5" stroke-linejoin="round"/><line x1="88" y1="118" x2="152" y2="118" stroke="${stroke}" stroke-width="3" opacity="0.45"/></svg>`
+  );
 }
 
-export function createDemoItems(): ClothingItem[] {
+let cachedDemoItems: readonly ClothingItem[] | null = null;
+let cachedDemoOutfits: readonly SavedOutfit[] | null = null;
+
+function buildDemoItemsTemplate(): readonly ClothingItem[] {
   const baseTime = 1730000000000;
+  const makeItem = (
+    item: Omit<ClothingItem, 'thumbnailDataUrl' | 'hasFullImage'>
+  ): ClothingItem => ({
+    ...item,
+    thumbnailDataUrl: item.imageDataUrl,
+    hasFullImage: true,
+  });
 
   return [
-    {
+    makeItem({
       id: 'demo-top-1',
       name: '純棉寬版白T恤',
       category: 'top',
@@ -121,8 +88,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 1000,
       updatedAt: baseTime + 1000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-top-2',
       name: '水洗牛津布長袖襯衫',
       category: 'top',
@@ -135,8 +102,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 2000,
       updatedAt: baseTime + 2000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-top-3',
       name: '美麗諾圓領針織衫',
       category: 'top',
@@ -149,8 +116,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 3000,
       updatedAt: baseTime + 3000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-bottom-1',
       name: '直筒原色丹寧褲',
       category: 'bottom',
@@ -163,8 +130,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 4000,
       updatedAt: baseTime + 4000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-bottom-2',
       name: '卡其斜紋休閒長褲',
       category: 'bottom',
@@ -177,8 +144,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 5000,
       updatedAt: baseTime + 5000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-bottom-3',
       name: '炭黑垂墜感長裙',
       category: 'bottom',
@@ -191,8 +158,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 6000,
       updatedAt: baseTime + 6000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-outerwear-1',
       name: '防潑水連帽風衣',
       category: 'outerwear',
@@ -205,8 +172,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 7000,
       updatedAt: baseTime + 7000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-outerwear-2',
       name: '亞麻混紡開襟外套',
       category: 'outerwear',
@@ -219,8 +186,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 8000,
       updatedAt: baseTime + 8000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-shoes-1',
       name: '防潑水小白鞋',
       category: 'shoes',
@@ -233,8 +200,8 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 9000,
       updatedAt: baseTime + 9000,
-    },
-    {
+    }),
+    makeItem({
       id: 'demo-accessory-1',
       name: '厚磅帆布托特包',
       category: 'accessory',
@@ -247,13 +214,12 @@ export function createDemoItems(): ClothingItem[] {
       isDemo: true,
       createdAt: baseTime + 10000,
       updatedAt: baseTime + 10000,
-    },
+    }),
   ];
 }
 
-export function createDemoOutfits(): SavedOutfit[] {
+function buildDemoOutfitsTemplate(): readonly SavedOutfit[] {
   const baseTime = 1730000000000;
-
   return [
     {
       id: 'demo-outfit-1',
@@ -267,6 +233,7 @@ export function createDemoOutfits(): SavedOutfit[] {
       },
       isDemo: true,
       createdAt: baseTime + 20000,
+      updatedAt: baseTime + 20000,
     },
     {
       id: 'demo-outfit-2',
@@ -280,6 +247,28 @@ export function createDemoOutfits(): SavedOutfit[] {
       },
       isDemo: true,
       createdAt: baseTime + 21000,
+      updatedAt: baseTime + 21000,
     },
   ];
+}
+
+export function createDemoItems(): ClothingItem[] {
+  if (!cachedDemoItems) {
+    cachedDemoItems = buildDemoItemsTemplate();
+  }
+  return cachedDemoItems.map((item) => ({
+    ...item,
+    seasons: [...item.seasons],
+  }));
+}
+
+export function createDemoOutfits(): SavedOutfit[] {
+  if (!cachedDemoOutfits) {
+    cachedDemoOutfits = buildDemoOutfitsTemplate();
+  }
+  return cachedDemoOutfits.map((outfit) => ({
+    ...outfit,
+    slots: { ...outfit.slots },
+    ...(outfit.layout ? { layout: { ...outfit.layout } } : {}),
+  }));
 }
