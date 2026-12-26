@@ -1,6 +1,7 @@
-import { Component, useCallback, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   AlertTriangle,
+  CircleHelp,
   Layers,
   RotateCcw,
   Settings,
@@ -9,11 +10,17 @@ import {
   X,
 } from 'lucide-react';
 import { ClosetView } from './components/ClosetView';
+import { GuidedWalkthroughBar } from './components/GuidedWalkthroughBar';
 import { InAppBrowserBanner } from './components/InAppBrowserBanner';
 import { InsightsView } from './components/InsightsView';
+import { OnboardingModal } from './components/OnboardingModal';
 import { OutfitStudioView } from './components/OutfitStudioView';
 import { SettingsModal } from './components/SettingsModal';
 import { useWardrobe } from './hooks/useWardrobe';
+import {
+  hasCompletedOnboarding,
+  markOnboardingCompleted,
+} from './lib/onboardingStorage';
 import type { AppTab, ClosetExternalFilter, ClothingItem } from './types/wardrobe';
 
 const TAB_ITEMS: { id: AppTab; label: string; icon: typeof Shirt }[] = [
@@ -93,11 +100,26 @@ export default function App() {
     insights: false,
   });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
+  const [walkthroughStep, setWalkthroughStep] = useState<number | null>(null);
+  const [pendingClosetAction, setPendingClosetAction] = useState<
+    'add' | 'photo-import' | null
+  >(null);
+  const hasCheckedOnboardingRef = useRef(false);
 
   const [pendingItemToEquip, setPendingItemToEquip] = useState<ClothingItem | null>(null);
   const [closetExternalFilter, setClosetExternalFilter] = useState<ClosetExternalFilter | null>(
     null
   );
+
+  // 首次開啟時（待本機衣櫃初始化完成後）自動彈出完整新手教學
+  useEffect(() => {
+    if (wardrobe.isLoading || hasCheckedOnboardingRef.current) return;
+    hasCheckedOnboardingRef.current = true;
+    if (!hasCompletedOnboarding()) {
+      setIsOnboardingOpen(true);
+    }
+  }, [wardrobe.isLoading]);
 
   const handleSelectTab = useCallback((tab: AppTab) => {
     setActiveTab(tab);
@@ -114,6 +136,48 @@ export default function App() {
 
   const handleCloseSettings = useCallback(() => {
     setIsSettingsOpen(false);
+  }, []);
+
+  const handleOpenOnboarding = useCallback(() => {
+    setIsSettingsOpen(false);
+    setIsOnboardingOpen(true);
+  }, []);
+
+  const handleCloseOnboarding = useCallback(() => {
+    markOnboardingCompleted();
+    setIsOnboardingOpen(false);
+  }, []);
+
+  const handleStartDemoTour = useCallback(async () => {
+    markOnboardingCompleted();
+    if (!wardrobe.hasDemoData) {
+      await wardrobe.loadDemoData();
+    }
+    setIsOnboardingOpen(false);
+    handleSelectTab('closet');
+    setWalkthroughStep(0);
+  }, [handleSelectTab, wardrobe]);
+
+  const handleStartAddItemFromOnboarding = useCallback(() => {
+    markOnboardingCompleted();
+    setIsOnboardingOpen(false);
+    handleSelectTab('closet');
+    setPendingClosetAction('add');
+  }, [handleSelectTab]);
+
+  const handleStartPhotoImportFromOnboarding = useCallback(() => {
+    markOnboardingCompleted();
+    setIsOnboardingOpen(false);
+    handleSelectTab('closet');
+    setPendingClosetAction('photo-import');
+  }, [handleSelectTab]);
+
+  const handleConsumeClosetAction = useCallback(() => {
+    setPendingClosetAction(null);
+  }, []);
+
+  const handleFinishWalkthrough = useCallback(() => {
+    setWalkthroughStep(null);
   }, []);
 
   const handleWearInStudio = useCallback(
@@ -204,11 +268,22 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleOpenSettings}
-                    className="hidden rounded-full border border-[#E5E2DC] bg-[#EAE6DF] px-2.5 py-1 text-[11px] font-medium text-[#57544E] transition-colors hover:bg-[#E0DBD2] sm:inline-flex"
+                    className="hidden rounded-full border border-[#E5E2DC] bg-[#EAE6DF] px-2.5 py-1 text-[11px] font-medium text-[#57544E] transition-colors hover:bg-[#E0DBD2] xl:inline-flex"
                   >
                     含示範資料
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handleOpenOnboarding}
+                  aria-label="開啟新手教學指南"
+                  title="新手教學指南"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-white px-2.5 py-1.5 text-xs font-medium text-[#242422] transition-colors hover:bg-[#EAE6DF]/60 sm:px-3"
+                >
+                  <CircleHelp className="h-4 w-4 text-[#2D4A3E]" />
+                  <span className="hidden sm:inline">教學</span>
+                </button>
 
                 <button
                   type="button"
@@ -258,6 +333,17 @@ export default function App() {
 
           {/* Keep-Alive Tab Content */}
           <main className="mx-auto w-full max-w-7xl flex-1 px-4 pt-4 pb-24 sm:px-6 md:pb-10">
+            {walkthroughStep !== null && (
+              <GuidedWalkthroughBar
+                step={walkthroughStep}
+                activeTab={activeTab}
+                onSelectTab={handleSelectTab}
+                onStepChange={setWalkthroughStep}
+                onOpenSettings={handleOpenSettings}
+                onFinish={handleFinishWalkthrough}
+              />
+            )}
+
             <section
               aria-label="我的衣櫃"
               hidden={activeTab !== 'closet'}
@@ -279,6 +365,9 @@ export default function App() {
                 externalFilter={closetExternalFilter}
                 onConsumeExternalFilter={handleConsumeExternalFilter}
                 onLoadDemo={wardrobe.loadDemoData}
+                pendingAction={pendingClosetAction}
+                onConsumePendingAction={handleConsumeClosetAction}
+                onOpenOnboarding={handleOpenOnboarding}
               />
             </section>
 
@@ -379,6 +468,18 @@ export default function App() {
           onExportJson={wardrobe.exportJsonAsync}
           onImportJson={wardrobe.importJson}
           onPreviewBackup={wardrobe.previewBackup}
+          onOpenOnboarding={handleOpenOnboarding}
+        />
+
+        {/* First-Time & On-Demand Interactive Onboarding Guide */}
+        <OnboardingModal
+          isOpen={isOnboardingOpen}
+          hasDemoData={wardrobe.hasDemoData}
+          userItemCount={wardrobe.userItemCount}
+          onClose={handleCloseOnboarding}
+          onStartDemoTour={handleStartDemoTour}
+          onStartAddItem={handleStartAddItemFromOnboarding}
+          onStartPhotoImport={handleStartPhotoImportFromOnboarding}
         />
       </div>
     </AppErrorBoundary>

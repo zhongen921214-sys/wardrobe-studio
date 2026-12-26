@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import {
+  CircleHelp,
   EyeOff,
   Loader2,
   Plus,
@@ -57,6 +58,9 @@ export interface ClosetViewProps {
   externalFilter?: ClosetExternalFilter | null;
   onConsumeExternalFilter?: () => void;
   onLoadDemo: () => Promise<unknown>;
+  pendingAction?: 'add' | 'photo-import' | null;
+  onConsumePendingAction?: () => void;
+  onOpenOnboarding?: () => void;
 }
 
 type CategoryFilter = 'all' | ClothingCategory;
@@ -335,6 +339,9 @@ export function ClosetView({
   externalFilter,
   onConsumeExternalFilter,
   onLoadDemo,
+  pendingAction,
+  onConsumePendingAction,
+  onOpenOnboarding,
 }: ClosetViewProps) {
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>('all');
   const [selectedColor, setSelectedColor] = useState<ColorFilter>('all');
@@ -356,6 +363,18 @@ export function ClosetView({
 
   const [loadingDemo, setLoadingDemo] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // 套用從新手教學傳入的立即開啟動作（新增衣物或穿搭照自動抓）
+  useEffect(() => {
+    if (!pendingAction) return;
+    if (pendingAction === 'add') {
+      setEditingItem(null);
+      setIsFormOpen(true);
+    } else if (pendingAction === 'photo-import') {
+      setIsPhotoImportOpen(true);
+    }
+    onConsumePendingAction?.();
+  }, [pendingAction, onConsumePendingAction]);
 
   // 套用從其他分頁（例如購物決策）傳入的外部篩選
   useEffect(() => {
@@ -827,6 +846,17 @@ export function ClosetView({
                   <Sparkles className="h-3.5 w-3.5 text-[#2D4A3E]" />
                 )}
                 <span>{loadingDemo ? '正在載入示範衣櫃…' : '載入示範衣櫃先試玩'}</span>
+              </button>
+            )}
+
+            {onOpenOnboarding && (
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-[#2D4A3E] transition-colors hover:bg-[#EEF3F0]"
+              >
+                <CircleHelp className="h-3.5 w-3.5" />
+                <span>不知道怎麼用？看 1 分鐘新手教學</span>
               </button>
             )}
           </div>

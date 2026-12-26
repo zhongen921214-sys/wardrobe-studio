@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  CircleHelp,
   Download,
   FolderArchive,
   HardDrive,
@@ -50,6 +51,7 @@ export interface SettingsModalProps {
     onProgress?: (pct: number) => void
   ) => Promise<ImportBackupResult>;
   onPreviewBackup?: (file: File) => Promise<BackupPreview>;
+  onOpenOnboarding?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -105,6 +107,7 @@ function SettingsModalContent({
   onExportJson,
   onImportJson,
   onPreviewBackup,
+  onOpenOnboarding,
 }: SettingsModalProps) {
   const [browserInfo] = useState(() => detectInAppBrowser());
   const [busyAction, setBusyAction] = useState<
@@ -611,6 +614,18 @@ function SettingsModalContent({
                 <span>{busyAction === 'clearDemo' ? '清空中...' : '清空示範資料'}</span>
               </button>
             </div>
+
+            {onOpenOnboarding && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onOpenOnboarding}
+                className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E2DC] bg-[#F8F7F4] px-3.5 py-2 text-xs font-medium text-[#242422] transition-colors hover:bg-[#EAE6DF] disabled:opacity-50"
+              >
+                <CircleHelp className="h-3.5 w-3.5 shrink-0 text-[#2D4A3E]" />
+                <span>重新觀看新手互動教學</span>
+              </button>
+            )}
           </section>
 
           {/* 4. 備份與還原 */}
